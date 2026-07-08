@@ -75,9 +75,12 @@ def cosine_angles(G_star: Tensor, w: Tensor) -> Tensor:
 
     Uses the identity form. Returns a length-``m`` fp64 vector. Values in
     [-1, 1]; negative means cone violation (UPGrad guarantee broken for that i).
+
+    Asserts fp64 inputs: callers that hold an fp32 weight vector (the formation
+    arm's output dtype) must upcast first. :func:`compute_metrics` does this.
     """
-    G_star = fp64(G_star) if G_star.dtype != torch.float64 else G_star
-    w = fp64(w) if w.dtype != torch.float64 else w
+    assert_dtype(G_star, "fp64", name="G_star")
+    assert_dtype(w, "fp64", name="w")
     inner = inner_products(G_star, w)  # <d, g_i>
     d_sq = d_squared_norm(G_star, w)
     g_sq = grad_squared_norms(G_star)
@@ -115,9 +118,12 @@ def compute_metrics(G_star: Tensor, w: Tensor, tau_grid: tuple[float, ...] = (0.
 
 
 def relative_weight_error(w: Tensor, w_star: Tensor) -> float:
-    """``||w - w_star||_inf / max(||w_star||_inf, eps)`` in fp64."""
-    w = fp64(w)
-    w_star = fp64(w_star)
+    """``||w - w_star||_inf / max(||w_star||_inf, eps)`` in fp64.
+
+    Asserts fp64 inputs; callers upcast before calling.
+    """
+    assert_dtype(w, "fp64", name="w")
+    assert_dtype(w_star, "fp64", name="w_star")
     denom = float(w_star.abs().max().item())
     denom = max(denom, 1e-30)
     return float((w - w_star).abs().max().item() / denom)
@@ -126,13 +132,15 @@ def relative_weight_error(w: Tensor, w_star: Tensor) -> float:
 def angular_error_deg(G_star: Tensor, w: Tensor, w_star: Tensor) -> float:
     """Angle between ``d = J^T w`` and ``d_star = J^T w_star`` in degrees, via
     ``cos(angle) = (w^T G w_star) / (sqrt(w^T G w) * sqrt(w_star^T G w_star))``.
+
+    Asserts fp64 inputs; callers upcast before calling.
     """
-    G64 = fp64(G_star)
-    w = fp64(w)
-    w_star = fp64(w_star)
-    num = float((w @ G64 @ w_star).item())
-    dw = float(torch.sqrt(torch.clamp((w @ G64 @ w), min=0.0)).item())
-    ds = float(torch.sqrt(torch.clamp((w_star @ G64 @ w_star), min=0.0)).item())
+    assert_dtype(G_star, "fp64", name="G_star")
+    assert_dtype(w, "fp64", name="w")
+    assert_dtype(w_star, "fp64", name="w_star")
+    num = float((w @ G_star @ w_star).item())
+    dw = float(torch.sqrt(torch.clamp((w @ G_star @ w), min=0.0)).item())
+    ds = float(torch.sqrt(torch.clamp((w_star @ G_star @ w_star), min=0.0)).item())
     denom = dw * ds
     if denom <= 0:
         return 0.0

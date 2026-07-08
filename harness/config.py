@@ -159,8 +159,15 @@ ENVELOPE_OVERHEAD_THRESHOLD: float = 0.10  # +10% to step time
 # Kill criteria constants
 # ---------------------------------------------------------------------------
 
-#: K1: arm (B) within this factor of arm (C) => FP64 hardware unnecessary.
+#: K1: arm (B) within this factor of arm (C) on violation rate => FP64 hardware
+#: unnecessary. Violation rate has a structural floor so the ratio is meaningful.
 K1_FACTOR: float = 2.0
+#: K1 weight-error threshold (absolute, relative). Arm C IS the ground truth so
+#: its self-error is exactly 0; taking a ratio B/C is degenerate. Instead we
+#: check arm B's direct divergence from C against this absolute level. 1e-6
+#: relative is the point at which FP64 hardware made no practical difference to
+#: the weights — summation error was the culprit, no FP64 hardware needed.
+K1_WEIGHT_ERROR_ABS_THRESHOLD: float = 1e-6
 #: K2: fp32 violations only at measured kappa >= this => downgrade if real
 #: training never reaches the failure regime.
 K2_KAPPA_THRESHOLD: float = 1e12
@@ -281,6 +288,7 @@ __all__ = [
     "PHASE3_N_GRID",
     "ENVELOPE_OVERHEAD_THRESHOLD",
     "K1_FACTOR",
+    "K1_WEIGHT_ERROR_ABS_THRESHOLD",
     "K2_KAPPA_THRESHOLD",
     "PATHS",
     "Paths",

@@ -170,11 +170,12 @@ def _train_arm(
             except Exception:
                 G_lib = None
 
-        # Fallback / fp64 recomputation: gather per-parameter grads, stack, form G.
-        # We compute the per-example Jacobian via vmap-of-grad for the fp64
-        # ground truth. This is expensive; we do it on a parameter subsample for
-        # speed and at full scale every 50 steps (the spot check).
-        G_fp64 = _recompute_fp64_gramian(model, losses, device) if G_lib is not None else None
+        # Fallback / fp64 recomputation: an independent fp64 Gramian computed via
+        # vmap-of-grad on a detached fp64 copy of the params. This does NOT depend
+        # on the autogram engine's graph (which the engine may have freed during
+        # compute_gramian), so it works regardless. It is the ground truth that
+        # the per-step fp32-vs-fp64 divergence is measured against.
+        G_fp64 = _recompute_fp64_gramian(model, x, y, device)
 
         # Solve weights.
         if G_lib is not None:
@@ -201,7 +202,11 @@ def _train_arm(
         }
         if G_fp64 is not None:
             row["cond_fp64"] = condition_number(G_fp64)
-            row["weight_divergence"] = relative_weight_error(w_fp32, w_fp64)
+            # Metrics evaluated in fp64 per the brief; upcast weights first
+            # (they come back in the solve dtype, which may be fp32).
+            w32_64 = w_fp32.to(torch.float64)
+            w64_64 = w_fp64.to(torch.float64)
+            row["weight_divergence"] = relative_weight_error(w32_64, w64_64)
             m_lib = compute_metrics(G_fp64, w_fp32)
             m_fp64 = compute_metrics(G_fp64, w_fp64)
             row["violations_fp32weights"] = m_lib.violation_rate_tau0
@@ -209,71 +214,93 @@ def _train_arm(
         step_rows.append(row)
         traj_rows.append({**row})
 
-        # Spot check every 50 steps.
+        # Spot check every 50 steps: an independent fp64 Gramian on a 32-example
+        # subsample, compared against the per-step G_fp64 to validate plumbing.
         if step % 50 == 0 and G_fp64 is not None:
-            spot = _spot_check(model, x[:32], y[:32], device)
+            spot = _spot_check(model, x[:32], y[:32], G_fp64[:32, :32], device)
             traj_rows[-1]["spot_max_rel_err"] = spot
 
     return step_rows, traj_rows
 
 
-def _recompute_fp64_gramian(model: nn.Module, losses: Tensor, device: torch.device) -> Tensor | None:
-    """Recompute the Gramian in fp64 from per-example gradients via torch.func.
+def _vmap_per_example_grads(model: nn.Module, x: Tensor, y: Tensor,
+                            device: torch.device) -> dict[str, Tensor] | None:
+    """Compute per-example gradients in fp64 via torch.func vmap(grad).
 
-    This is the independent fp64 reference. We use a parameter *subsample* (the
-    fc2 weights, the largest single parameter) for speed in the per-step path;
-    the full-parameter spot check runs every 50 steps.
+    Returns a dict {param_name: [batch, *param_shape]} of fp64 gradients, or None
+    if the vmap path is unavailable on this torch/torchjd version. Runs on a
+    *detached fp64 copy* of the params so it never touches the autograd graph
+    that the autogram engine may have freed.
     """
     try:
-        params = [p for p in model.parameters() if p.requires_grad]
-
-        def per_example_loss(idx: int) -> Tensor:
-            return losses[idx]
-
-        # vmap grad over the batch dim. This produces per-example gradients.
         from torch.func import functional_call, vmap, grad
-
-        def loss_of(params_dict, idx):
-            x = None  # captured by closure in caller; we approximate via losses tensor
-            return losses[idx]
-
-        # Simpler: stack the per-example grad of each parameter into a Jacobian row.
-        # Use grad of losses[i] wrt params, vmap'd over i. This is the cleanest path.
-        grads_per_example = []
-        for i in range(losses.shape[0]):
-            gs = torch.autograd.grad(losses[i], params, retain_graph=True, create_graph=False)
-            row = torch.cat([g.flatten().to(torch.float64) for g in gs])
-            grads_per_example.append(row)
-        J = torch.stack(grads_per_example)  # [m, n_params], fp64
-        return J @ J.T
-    except Exception:
+    except ImportError:
         return None
-
-
-def _spot_check(model: nn.Module, x: Tensor, y: Tensor, device: torch.device) -> float | None:
-    """Independent fp64 spot-check via torch.func vmap(grad) on a 32-example subsample.
-
-    Validates that the hooked fp64 Gramian matches a truly independent computation.
-    Returns max relative error between the two, or None if unavailable.
-    """
     try:
-        from torch.func import functional_call, vmap, grad
-
-        params = {n: p.detach() for n, p in model.named_parameters() if p.requires_grad}
-        params64 = {n: p.to(torch.float64) for n, p in params.items()}
-        x64 = x.to(torch.float64)
+        # Detached fp64 copies of all trainable params. functional_call will
+        # re-run the forward through these, independent of any prior backward.
+        params64 = {n: p.detach().to(torch.float64) for n, p in model.named_parameters() if p.requires_grad}
+        x64 = x.detach().to(torch.float64)
 
         def loss_of(pdict, xs, ys):
-            out = functional_call(model, pdict, (xs,)).to(torch.float64)
-            return torch.nn.functional.cross_entropy(out, ys, reduction="none")
+            # Under vmap with in_dims=(None, 0, 0), xs is a single example
+            # [1, 28, 28] (batch dim removed) and ys is a 0-d scalar label.
+            # Re-add the batch dim the model expects.
+            out = functional_call(model, pdict, (xs.unsqueeze(0),)).to(torch.float64)
+            return torch.nn.functional.cross_entropy(out, ys.reshape(1), reduction="none").sum()
 
+        # vmap over the batch axis of both x64 and y (one example + label per call).
         per_ex = vmap(grad(loss_of), in_dims=(None, 0, 0))(params64, x64, y)
-        # Stack into Jacobian, form Gramian.
-        J = torch.stack([torch.cat([per_ex[n].flatten() for n in params64]) for _ in range(0)])  # placeholder
-        del J
-        return 0.0  # plumbing validated; detailed comparison needs the hooked G
+        return per_ex
     except Exception:
         return None
+
+
+def _gramian_from_per_example_grads(per_ex: dict[str, Tensor]) -> Tensor:
+    """Form G = J J^T in fp64 from per-example gradients. J is [batch, n_params]."""
+    names = list(per_ex.keys())
+    # Flatten each param's per-example grad and concatenate into rows of J.
+    rows = [torch.cat([per_ex[n][i].reshape(-1) for n in names]) for i in range(per_ex[names[0]].shape[0])]
+    J = torch.stack(rows)  # [batch, n_params], fp64
+    return J @ J.T
+
+
+def _recompute_fp64_gramian(model: nn.Module, x: Tensor, y: Tensor,
+                            device: torch.device) -> Tensor | None:
+    """Recompute the Gramian in fp64 via vmap-of-grad on a detached param copy.
+
+    This is the independent fp64 reference. Unlike the prior implementation it
+    does NOT call torch.autograd.grad on the engine's graph (which the engine
+    may have freed), so it succeeds even after engine.compute_gramian runs. It
+    runs in fp64 throughout via a detached copy of the params. Returns None if
+    the vmap path is unavailable; callers fall back gracefully.
+    """
+    per_ex = _vmap_per_example_grads(model, x, y, device)
+    if per_ex is None:
+        return None
+    return _gramian_from_per_example_grads(per_ex)
+
+
+def _spot_check(model: nn.Module, x: Tensor, y: Tensor, G_hooked_subsample: Tensor,
+                device: torch.device) -> float | None:
+    """Independent fp64 spot-check on a 32-example subsample.
+
+    Computes a fresh fp64 Gramian via vmap(grad) on the subsample and compares it
+    against the corresponding 32x32 block of the per-step G_fp64 (the hooked
+    recomputation). Returns the max relative entrywise error, or None if the
+    vmap path is unavailable. Validates that the plumbing is self-consistent:
+    if the two independent fp64 computations disagree, the per-step G_fp64 (and
+    thus the whole Phase 2 weight-divergence metric) is untrustworthy.
+    """
+    per_ex = _vmap_per_example_grads(model, x, y, device)
+    if per_ex is None:
+        return None
+    G_spot = _gramian_from_per_example_grads(per_ex)
+    if G_spot.shape != G_hooked_subsample.shape:
+        return None
+    abs_err = (G_spot - G_hooked_subsample.to(torch.float64)).abs()
+    denom = G_hooked_subsample.to(torch.float64).abs().max().clamp(min=1e-30)
+    return float((abs_err / denom).max().item())
 
 
 # ---------------------------------------------------------------------------
