@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual env
+.venv/
+venv/
+
+# Test / coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Harness outputs (regenerable from a run) — except hand-curated docs.
+# Ignore contents (results/*), not the dir, so the !exceptions below can apply.
+results/*
+!results/DEVIATIONS.md
+!results/phase0_findings.md
+
+# macOS
+.DS_Store

@@ -1,0 +1,238 @@
+"""Central configuration: deterministic seeds, problem grids, output paths.
+
+All experiment knobs live here so phases never hardcode sweep parameters.
+The grids below are the *full* sweep; phase modules prune them when ``--quick``
+is passed (see :func:`grids_for`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Determinism
+# ---------------------------------------------------------------------------
+
+#: Master seed. Every RNG (torch, numpy, python) is derived from this so runs
+#: are reproducible. Logged at the top of every report.
+MASTER_SEED: int = 20260707
+
+# ---------------------------------------------------------------------------
+# Condition-number sweep
+# ---------------------------------------------------------------------------
+
+#: Certified kappa targets. fp64 reference is adequate here (sqrt(n)-scale
+#: accumulation keeps eps-sqrt(n) well below the smallest eigenvalue for these
+#: condition numbers at n up to 1e6; see reference.validity_boundary).
+KAPPA_GRID_CERTIFIED: tuple[float, ...] = (1e2, 1e4, 1e6, 1e8, 1e10, 1e12)
+
+#: Exploratory point beyond the certified range. Results at this kappa are
+#: flagged in plots and the report as "beyond-reference-validity".
+KAPPA_EXPLORATORY: tuple[float, ...] = (1e14,)
+
+# ---------------------------------------------------------------------------
+# Problem sizes
+# ---------------------------------------------------------------------------
+
+#: Number of objectives/rows of the Jacobian (m = batch size for IWRM).
+M_GRID_DEFAULT: tuple[int, ...] = (16, 256)
+M_GRID_FULL: tuple[int, ...] = (4, 16, 256, 512)
+
+#: Number of parameters (columns of the Jacobian).
+N_GRID_DEFAULT: tuple[int, ...] = (int(1e5), int(1e6))
+N_GRID_TARGETED: tuple[int, ...] = (int(1e7),)  # targeted subset, Gaussian factor
+
+#: Chunk counts along n, simulating autogram's per-layer granularity.
+CHUNK_COUNTS: tuple[int, ...] = (16, 64, 256)
+
+#: GEMM microbenchmark shapes (device registry).
+MICROBENCH_M: tuple[int, ...] = (128, 512)
+MICROBENCH_N_CHUNK: int = 65536
+MICROBENCH_WARMUPS: int = 5
+MICROBENCH_REPS: int = 20
+
+# ---------------------------------------------------------------------------
+# Replication
+# ---------------------------------------------------------------------------
+
+#: Seeds per cell. The brief mandates >=20 at n<=1e5 and >=5 at n>=1e6.
+SEEDS_DEFAULT_N_SMALL: int = 20  # n <= 1e5
+SEEDS_DEFAULT_N_LARGE: int = 5   # n >= 1e6
+SEEDS_QUICK: int = 2
+
+#: Bootstrap confidence interval coverage.
+BOOTSTRAP_CI_LEVEL: float = 0.95
+BOOTSTRAP_RESAMPLES: int = 2000
+
+# ---------------------------------------------------------------------------
+# Cone-violation thresholds (tau in the brief's metric definitions)
+# ---------------------------------------------------------------------------
+
+VIOLATION_TAU_GRID: tuple[float, ...] = (0.0, 1e-6)
+
+# ---------------------------------------------------------------------------
+# Validity tolerances
+# ---------------------------------------------------------------------------
+
+#: Relative tolerance for certifying the fp64 reimplementation against torchjd's
+#: own output on well-conditioned inputs (brief mandate: 1e-10).
+REIMPL_VALIDATION_RTOL: float = 1e-10
+
+#: mpmath certification: compare chunked-fp64 G_star against a 50-decimal-digit
+#: reference at small sizes.
+MPMATH_WORKDPS: int = 50
+MPMATH_CERT_MAX_M: int = 16
+MPMATH_CERT_MAX_N: int = int(1e4)
+
+# ---------------------------------------------------------------------------
+# Phase 3 / economics
+# ---------------------------------------------------------------------------
+
+#: Default prices (USD), overridable via repeated --price "NAME=USD". Always
+#: labeled as assumptions in the report.
+DEFAULT_PRICES: dict[str, float] = {
+    "P100": 30.0,
+    "V100 SXM2": 80.0,
+    "RTX 3090": 700.0,
+    "RTX 5090": 2000.0,
+    "RTX Pro 6000 Blackwell": 8000.0,
+}
+
+#: Phase 3 placement modes.
+PHASE3_BATCH_GRID: tuple[int, ...] = (128, 512)
+PHASE3_N_GRID: tuple[int, ...] = (int(1e6), int(1e7))
+
+#: Step-time overhead envelope threshold (the "practical scope" deliverable).
+ENVELOPE_OVERHEAD_THRESHOLD: float = 0.10  # +10% to step time
+
+# ---------------------------------------------------------------------------
+# Kill criteria constants
+# ---------------------------------------------------------------------------
+
+#: K1: arm (B) within this factor of arm (C) => FP64 hardware unnecessary.
+K1_FACTOR: float = 2.0
+#: K2: fp32 violations only at measured kappa >= this => downgrade if real
+#: training never reaches the failure regime.
+K2_KAPPA_THRESHOLD: float = 1e12
+
+# ---------------------------------------------------------------------------
+# Output paths
+# ---------------------------------------------------------------------------
+
+#: Default results directory (relative to cwd). CSVs, figures, the report,
+#: and DEVIATIONS.md all land under here.
+RESULTS_DIR: Path = Path("results")
+
+#: Names of the CSVs and figures produced by each phase. Centralized so the
+#: report builder and tests agree on locations.
+@dataclass(frozen=True)
+class Paths:
+    results_dir: Path = RESULTS_DIR
+    phase0_findings: Path = RESULTS_DIR / "phase0_findings.md"
+    phase1_csv: Path = RESULTS_DIR / "phase1_gramian_study.csv"
+    phase1_ci_csv: Path = RESULTS_DIR / "phase1_gramian_study_ci.csv"
+    phase2_step_csv: Path = RESULTS_DIR / "phase2_per_step.csv"
+    phase2_traj_csv: Path = RESULTS_DIR / "phase2_trajectories.csv"
+    phase2_spot_csv: Path = RESULTS_DIR / "phase2_spot_checks.csv"
+    phase3_latency_csv: Path = RESULTS_DIR / "phase3_latency.csv"
+    phase3_envelope_csv: Path = RESULTS_DIR / "phase3_envelope.csv"
+    phase3_priceperf_csv: Path = RESULTS_DIR / "phase3_priceperf.csv"
+    deviations: Path = RESULTS_DIR / "DEVIATIONS.md"
+    report: Path = RESULTS_DIR / "report.md"
+    figs_dir: Path = RESULTS_DIR / "figures"
+
+
+PATHS = Paths()
+
+
+# ---------------------------------------------------------------------------
+# Grid selection per mode
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Grids:
+    """A pruned set of sweep grids for one run."""
+
+    kappa: tuple[float, ...]
+    m: tuple[int, ...]
+    n: tuple[int, ...]
+    seeds_small: int
+    seeds_large: int
+
+
+def grids_for(quick: bool, full: bool = False) -> Grids:
+    """Return the sweep grids for the requested mode.
+
+    - ``quick``: minutes end-to-end; tiny grids, few seeds. Used to shake out
+      plumbing before the real run.
+    - default: the brief's default grid (~2 GPU-hours).
+    - ``full``: the complete grid including m in {4,512} and n=1e7.
+    """
+    if quick:
+        return Grids(
+            kappa=(1e2, 1e8),
+            m=(16,),
+            n=(int(1e4),),
+            seeds_small=SEEDS_QUICK,
+            seeds_large=SEEDS_QUICK,
+        )
+    kappa = KAPPA_GRID_CERTIFIED + KAPPA_EXPLORATORY
+    if full:
+        return Grids(
+            kappa=kappa,
+            m=M_GRID_FULL,
+            n=N_GRID_DEFAULT + N_GRID_TARGETED,
+            seeds_small=SEEDS_DEFAULT_N_SMALL,
+            seeds_large=SEEDS_DEFAULT_N_LARGE,
+        )
+    return Grids(
+        kappa=kappa,
+        m=M_GRID_DEFAULT,
+        n=N_GRID_DEFAULT,
+        seeds_small=SEEDS_DEFAULT_N_SMALL,
+        seeds_large=SEEDS_DEFAULT_N_LARGE,
+    )
+
+
+def ensure_results_dir() -> Path:
+    """Create the results directory tree and return it."""
+    PATHS.figs_dir.mkdir(parents=True, exist_ok=True)
+    return PATHS.results_dir
+
+
+__all__ = [
+    "MASTER_SEED",
+    "KAPPA_GRID_CERTIFIED",
+    "KAPPA_EXPLORATORY",
+    "M_GRID_DEFAULT",
+    "M_GRID_FULL",
+    "N_GRID_DEFAULT",
+    "N_GRID_TARGETED",
+    "CHUNK_COUNTS",
+    "MICROBENCH_M",
+    "MICROBENCH_N_CHUNK",
+    "MICROBENCH_WARMUPS",
+    "MICROBENCH_REPS",
+    "SEEDS_DEFAULT_N_SMALL",
+    "SEEDS_DEFAULT_N_LARGE",
+    "SEEDS_QUICK",
+    "BOOTSTRAP_CI_LEVEL",
+    "BOOTSTRAP_RESAMPLES",
+    "VIOLATION_TAU_GRID",
+    "REIMPL_VALIDATION_RTOL",
+    "MPMATH_WORKDPS",
+    "MPMATH_CERT_MAX_M",
+    "MPMATH_CERT_MAX_N",
+    "DEFAULT_PRICES",
+    "PHASE3_BATCH_GRID",
+    "PHASE3_N_GRID",
+    "ENVELOPE_OVERHEAD_THRESHOLD",
+    "K1_FACTOR",
+    "K2_KAPPA_THRESHOLD",
+    "PATHS",
+    "Paths",
+    "Grids",
+    "grids_for",
+    "ensure_results_dir",
+]

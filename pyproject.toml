@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torchjd-fp64-bench"
+version = "0.1.0"
+description = "Benchmark harness for FP64 Gramian accumulation and aggregator weighting in TorchJD."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "click>=8.1",
+    "torch>=2.3",
+    # quadprog_projector extra pulls qpsolvers + quadprog, required by UPGrad's projector.
+    "torchjd[quadprog_projector]",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "mpmath>=1.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.4",
+    "pytest-cov>=4.1",
+]
+
+[project.scripts]
+torchjd-fp64-bench = "harness.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["harness*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
+]
+# Filter the known harmless torchjd warning about aggregators being in beta.
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
