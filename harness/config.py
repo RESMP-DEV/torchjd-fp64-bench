@@ -100,9 +100,10 @@ DEFAULT_PRICES: dict[str, float] = {
     "P100": 30.0,
     # eBay 16GB SXM2 used cluster $142-$280, midpoint ~$170 (Jul 2026).
     "V100 SXM2": 170.0,
-    # Used $600-$1000, trending up on 24GB VRAM demand for AI/LLM workloads
-    # (Jul 2026). $700 was the floor; $850 is the realistic mid-market used.
-    "RTX 3090": 850.0,
+    # BestValueGPU tracker reading ~$1050 used (Jul 07 2026), pushed up by
+    # sustained 24GB VRAM demand for AI/LLM workloads. Earlier "used $600-$1000"
+    # ranges are stale; the tracker is the current signal.
+    "RTX 3090": 1050.0,
     # MSRP $1999 but street ~$4000 used / ~$4329 new (Amazon, Jul 2026); the
     # $2000 number is unattainable in practice. Used market slowly stabilizing.
     "RTX 5090": 4000.0,
