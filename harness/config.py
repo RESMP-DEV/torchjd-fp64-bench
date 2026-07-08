@@ -90,13 +90,25 @@ MPMATH_CERT_MAX_N: int = int(1e4)
 # ---------------------------------------------------------------------------
 
 #: Default prices (USD), overridable via repeated --price "NAME=USD". Always
-#: labeled as assumptions in the report.
+#: labeled as assumptions in the report. Values are Jul 2026 US used/street
+#: market (not MSRP — MSRP is unattainable for the constrained cards); P100 is
+#: the salvage-market floor and is left at its long-standing $30. Each entry is
+#: an assumption the operator should confirm for their own sourcing.
 DEFAULT_PRICES: dict[str, float] = {
+    # Salvage Pascal; deliberately untouched per project direction. The wild
+    # low is the whole point of the H2 economics story.
     "P100": 30.0,
-    "V100 SXM2": 80.0,
-    "RTX 3090": 700.0,
-    "RTX 5090": 2000.0,
-    "RTX Pro 6000 Blackwell": 8000.0,
+    # eBay 16GB SXM2 used cluster $142-$280, midpoint ~$170 (Jul 2026).
+    "V100 SXM2": 170.0,
+    # Used $600-$1000, trending up on 24GB VRAM demand for AI/LLM workloads
+    # (Jul 2026). $700 was the floor; $850 is the realistic mid-market used.
+    "RTX 3090": 850.0,
+    # MSRP $1999 but street ~$4000 used / ~$4329 new (Amazon, Jul 2026); the
+    # $2000 number is unattainable in practice. Used market slowly stabilizing.
+    "RTX 5090": 4000.0,
+    # Street $8500-$13250 with Nvidia raising list price ~55% over MSRP within
+    # a year; $9500 is the realistic current buy below the inflated list.
+    "RTX Pro 6000 Blackwell": 9500.0,
 }
 
 #: Default TDP annotations (watts), overridable via repeated
