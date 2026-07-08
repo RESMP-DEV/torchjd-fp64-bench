@@ -99,6 +99,41 @@ DEFAULT_PRICES: dict[str, float] = {
     "RTX Pro 6000 Blackwell": 8000.0,
 }
 
+#: Default TDP annotations (watts), overridable via repeated
+#: --assume-power-limit "NAME=W". Always labeled as assumptions. The brief is
+#: explicit that we never set power limits ourselves, only annotate with what the
+#: operator declares; these defaults fill the table when no declaration is given.
+DEFAULT_POWER_LIMITS: dict[str, float] = {
+    "P100": 250.0,                 # PCIe variant; SXM2 is 300W
+    "V100 SXM2": 300.0,
+    "RTX 3090": 350.0,             # Founders Edition
+    "RTX 5090": 575.0,
+    "RTX Pro 6000 Blackwell": 600.0,
+}
+
+#: Known-GPU metadata table: maps a canonical card key to its compute capability,
+#: native FP64:FP32 ratio (the H2 economics hinge), and a TDP default. The ratio
+#: is the *native* (non-emulated) FP64 throughput as a fraction of FP32 —
+#: 0.5 means 1:2 (Pascal/Volta datacenter salvage), 0.015625 means 1:64
+#: (Turing-and-later consumer + workstation, including Ada/Blackwell consumer).
+#: Used by the device registry to label cards in the report even before the host
+#: GEMM microbench runs. Vendor specs are banned from the *results*; this table
+#: is annotation-only and labeled as assumption.
+@dataclass(frozen=True)
+class KnownGpu:
+    cc: tuple[int, int]
+    fp64_ratio: float       # native fp64/fp32 throughput
+    fp64_ratio_label: str   # human label, e.g. "1:2"
+    tdp_watts: float
+
+KNOWN_GPUS: dict[str, KnownGpu] = {
+    "P100": KnownGpu(cc=(6, 0), fp64_ratio=0.5, fp64_ratio_label="1:2", tdp_watts=250.0),
+    "V100 SXM2": KnownGpu(cc=(7, 0), fp64_ratio=0.5, fp64_ratio_label="1:2", tdp_watts=300.0),
+    "RTX 3090": KnownGpu(cc=(8, 6), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=350.0),
+    "RTX 5090": KnownGpu(cc=(12, 0), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=575.0),
+    "RTX Pro 6000 Blackwell": KnownGpu(cc=(12, 0), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=600.0),
+}
+
 #: Phase 3 placement modes.
 PHASE3_BATCH_GRID: tuple[int, ...] = (128, 512)
 PHASE3_N_GRID: tuple[int, ...] = (int(1e6), int(1e7))
@@ -225,6 +260,9 @@ __all__ = [
     "MPMATH_CERT_MAX_M",
     "MPMATH_CERT_MAX_N",
     "DEFAULT_PRICES",
+    "DEFAULT_POWER_LIMITS",
+    "KnownGpu",
+    "KNOWN_GPUS",
     "PHASE3_BATCH_GRID",
     "PHASE3_N_GRID",
     "ENVELOPE_OVERHEAD_THRESHOLD",

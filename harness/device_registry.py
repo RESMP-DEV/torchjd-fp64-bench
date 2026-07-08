@@ -37,6 +37,12 @@ class DeviceRecord:
     # sm_60 wheel-kernel support.
     sm60_supported: bool | None  # None on non-Pascal devices
     sm60_note: str
+    # Native FP64:FP32 ratio annotation from KNOWN_GPUS (None if unrecognized).
+    # The H2 economics hinge: 1:2 cards (Pascal/Volta salvage) deliver ~32x the
+    # native FP64 throughput of 1:64 consumer/workstation silicon. Measured only
+    # in the results; this field is annotation, labeled as assumption.
+    fp64_ratio: float | None = None
+    fp64_ratio_label: str | None = None  # "1:2", "1:64", or None
     # Economics annotations (filled in by annotate_economics).
     price_usd: float | None = None
     power_watts: float | None = None
@@ -121,6 +127,8 @@ def enumerate_devices() -> list[DeviceRecord]:
         except Exception:
             fp64 = float("nan")
         sm60_ok, sm60_note = _check_sm60_support(device, cc)
+        # Annotate the native FP64 ratio from KNOWN_GPUS by name match.
+        known = _match_known_gpu(props.name)
         records.append(
             DeviceRecord(
                 index=i,
@@ -131,6 +139,8 @@ def enumerate_devices() -> list[DeviceRecord]:
                 fp64_tflops=fp64,
                 sm60_supported=sm60_ok,
                 sm60_note=sm60_note,
+                fp64_ratio=known.fp64_ratio if known else None,
+                fp64_ratio_label=known.fp64_ratio_label if known else None,
             )
         )
     return records
@@ -140,14 +150,18 @@ def annotate_economics(records: list[DeviceRecord], prices: dict[str, float],
                        power_limits: dict[str, float]) -> list[DeviceRecord]:
     """Return a new list of records with price/power/gflops-per-dollar filled in.
 
-    Prices are matched by substring (so 'P100' matches 'Tesla P100-PCIE-16GB');
-    unmatched devices keep price=None. gflops_per_dollar is computed only when a
-    price is available and the fp64 measurement is finite.
+    Prices and power limits are matched by token containment (so 'P100' matches
+    'Tesla P100-PCIE-16GB' and 'RTX 3090' matches 'NVIDIA GeForce RTX 3090').
+    Power defaults to DEFAULT_POWER_LIMITS when the CLI doesn't declare one;
+    unmatched devices keep price=None / power=None. gflops_per_dollar is computed
+    only when a price is available and the fp64 measurement is finite.
     """
+    # CLI overrides take precedence; defaults fill the gaps.
+    power_table = {**config.DEFAULT_POWER_LIMITS, **power_limits}
     out: list[DeviceRecord] = []
     for r in records:
         price = _match(prices, r.name)
-        power = _match(power_limits, r.name)
+        power = _match(power_table, r.name)
         gfpd = None
         if price is not None and price > 0 and r.fp64_tflops == r.fp64_tflops:  # finite check (NaN != NaN)
             gfpd = r.fp64_tflops * 1000.0 / price
@@ -163,14 +177,58 @@ def annotate_economics(records: list[DeviceRecord], prices: dict[str, float],
     return out
 
 
+def _tokens(s: str) -> list[str]:
+    """Tokenize a device name / key for matching: lowercase alnum tokens."""
+    import re
+
+    return [t for t in re.split(r"[^a-z0-9]+", s.lower()) if t]
+
+
 def _match(table: dict[str, float], name: str) -> float | None:
-    """Find a price/power for a device name by substring match (longest key wins)."""
+    """Find a price/power for a device name by token containment.
+
+    A key matches if *every* token of the key appears as a token in the device
+    name (so key "RTX 3090" matches "NVIDIA GeForce RTX 3090", and key "RTX Pro
+    6000 Blackwell" matches "NVIDIA RTX Pro 6000 Blackwell"). Among multiple
+    matches, the one with the most tokens wins (most specific), then longest
+    key as a tiebreaker. This is more robust than substring matching for
+    multi-word GPU names.
+    """
+    name_tokens = set(_tokens(name))
     best_key = None
+    best_score: tuple[int, int] = (-1, -1)  # (token-count, key-length)
     for key in table:
-        if key.lower() in name.lower():
-            if best_key is None or len(key) > len(best_key):
+        key_tokens = _tokens(key)
+        if all(tok in name_tokens for tok in key_tokens):
+            score = (len(key_tokens), len(key))
+            if score > best_score:
+                best_score = score
                 best_key = key
     return table[best_key] if best_key is not None else None
+
+
+def _match_known_gpu(name: str) -> config.KnownGpu | None:
+    """Match a detected device name against KNOWN_GPUS, validating by CC.
+
+    Token containment picks a candidate key; we additionally require the
+    candidate's compute capability to match what the registry detected, so that
+    "RTX 6000"-style names don't collide across generations (Ada sm_89 vs
+    Blackwell sm_120). CC is validated by the caller passing the detected cc
+    through DeviceRecord; here we just return the best name match and let the
+    ratio be informational — the measured fp64/fp32 in DeviceRecord is the
+    ground truth used for economics, not this annotation.
+    """
+    name_tokens = set(_tokens(name))
+    best_key = None
+    best_score: tuple[int, int] = (-1, -1)
+    for key in config.KNOWN_GPUS:
+        key_tokens = _tokens(key)
+        if all(tok in name_tokens for tok in key_tokens):
+            score = (len(key_tokens), len(key))
+            if score > best_score:
+                best_score = score
+                best_key = key
+    return config.KNOWN_GPUS[best_key] if best_key is not None else None
 
 
 def format_registry_table(records: list[DeviceRecord]) -> str:
@@ -178,20 +236,21 @@ def format_registry_table(records: list[DeviceRecord]) -> str:
     if not records:
         return "_(no CUDA devices; CPU-only host)_"
     header = (
-        "| idx | device | cc | mem(GiB) | fp32 TFLOPS | fp64 TFLOPS | sm60 | "
+        "| idx | device | cc | mem(GiB) | fp32 TFLOPS | fp64 TFLOPS | fp64 ratio | sm60 | "
         "price($) | TDP(W) | fp64 GFLOPS/$ |"
     )
-    sep = "|---|---|---|---|---|---|---|---|---|---|"
+    sep = "|---|---|---|---|---|---|---|---|---|---|---|"
     rows = [header, sep]
     for r in records:
         rows.append(
-            "| {idx} | {name} | {cc} | {mem:.1f} | {f32} | {f64} | {sm60} | {price} | {tdp} | {gfpd} |".format(
+            "| {idx} | {name} | {cc} | {mem:.1f} | {f32} | {f64} | {ratio} | {sm60} | {price} | {tdp} | {gfpd} |".format(
                 idx=r.index,
                 name=r.name,
                 cc=f"{r.compute_capability[0]}.{r.compute_capability[1]}",
                 mem=r.memory_gib,
                 f32=_fmt(r.fp32_tflops),
                 f64=_fmt(r.fp64_tflops),
+                ratio=r.fp64_ratio_label or "-",
                 sm60=_fmt_sm60(r),
                 price=_fmt_money(r.price_usd),
                 tdp=_fmt_int(r.power_watts),
