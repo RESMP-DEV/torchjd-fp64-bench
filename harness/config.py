@@ -107,9 +107,10 @@ DEFAULT_PRICES: dict[str, float] = {
     # MSRP $1999 but street ~$4000 used / ~$4329 new (Amazon, Jul 2026); the
     # $2000 number is unattainable in practice. Used market slowly stabilizing.
     "RTX 5090": 4000.0,
-    # Street $8500-$13250 with Nvidia raising list price ~55% over MSRP within
-    # a year; $9500 is the realistic current buy below the inflated list.
-    "RTX Pro 6000 Blackwell": 9500.0,
+    # Current Nvidia MSRP $13250 (raised ~55% over the $8565 launch price
+    # within a year). Street runs higher still; override via --price for your
+    # actual sourcing.
+    "RTX Pro 6000 Blackwell": 13250.0,
 }
 
 #: Default TDP annotations (watts), overridable via repeated
