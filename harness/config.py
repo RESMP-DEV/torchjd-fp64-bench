@@ -90,13 +90,62 @@ MPMATH_CERT_MAX_N: int = int(1e4)
 # ---------------------------------------------------------------------------
 
 #: Default prices (USD), overridable via repeated --price "NAME=USD". Always
-#: labeled as assumptions in the report.
+#: labeled as assumptions in the report. Values are Jul 2026 US used/street
+#: market (not MSRP — MSRP is unattainable for the constrained cards); P100 is
+#: the salvage-market floor and is left at its long-standing $30. Each entry is
+#: an assumption the operator should confirm for their own sourcing.
 DEFAULT_PRICES: dict[str, float] = {
+    # Salvage Pascal; deliberately untouched per project direction. The wild
+    # low is the whole point of the H2 economics story.
     "P100": 30.0,
-    "V100 SXM2": 80.0,
-    "RTX 3090": 700.0,
-    "RTX 5090": 2000.0,
-    "RTX Pro 6000 Blackwell": 8000.0,
+    # eBay 16GB SXM2 used cluster $142-$280, midpoint ~$170 (Jul 2026).
+    "V100 SXM2": 170.0,
+    # BestValueGPU tracker reading ~$1050 used (Jul 07 2026), pushed up by
+    # sustained 24GB VRAM demand for AI/LLM workloads. Earlier "used $600-$1000"
+    # ranges are stale; the tracker is the current signal.
+    "RTX 3090": 1050.0,
+    # MSRP $1999 but street ~$4000 used / ~$4329 new (Amazon, Jul 2026); the
+    # $2000 number is unattainable in practice. Used market slowly stabilizing.
+    "RTX 5090": 4000.0,
+    # Current Nvidia MSRP $13250 (raised ~55% over the $8565 launch price
+    # within a year). Street runs higher still; override via --price for your
+    # actual sourcing.
+    "RTX Pro 6000 Blackwell": 13250.0,
+}
+
+#: Default TDP annotations (watts), overridable via repeated
+#: --assume-power-limit "NAME=W". Always labeled as assumptions. The brief is
+#: explicit that we never set power limits ourselves, only annotate with what the
+#: operator declares; these defaults fill the table when no declaration is given.
+DEFAULT_POWER_LIMITS: dict[str, float] = {
+    "P100": 250.0,                 # PCIe variant; SXM2 is 300W
+    "V100 SXM2": 300.0,
+    "RTX 3090": 350.0,             # Founders Edition
+    "RTX 5090": 575.0,
+    "RTX Pro 6000 Blackwell": 600.0,
+}
+
+#: Known-GPU metadata table: maps a canonical card key to its compute capability,
+#: native FP64:FP32 ratio (the H2 economics hinge), and a TDP default. The ratio
+#: is the *native* (non-emulated) FP64 throughput as a fraction of FP32 —
+#: 0.5 means 1:2 (Pascal/Volta datacenter salvage), 0.015625 means 1:64
+#: (Turing-and-later consumer + workstation, including Ada/Blackwell consumer).
+#: Used by the device registry to label cards in the report even before the host
+#: GEMM microbench runs. Vendor specs are banned from the *results*; this table
+#: is annotation-only and labeled as assumption.
+@dataclass(frozen=True)
+class KnownGpu:
+    cc: tuple[int, int]
+    fp64_ratio: float       # native fp64/fp32 throughput
+    fp64_ratio_label: str   # human label, e.g. "1:2"
+    tdp_watts: float
+
+KNOWN_GPUS: dict[str, KnownGpu] = {
+    "P100": KnownGpu(cc=(6, 0), fp64_ratio=0.5, fp64_ratio_label="1:2", tdp_watts=250.0),
+    "V100 SXM2": KnownGpu(cc=(7, 0), fp64_ratio=0.5, fp64_ratio_label="1:2", tdp_watts=300.0),
+    "RTX 3090": KnownGpu(cc=(8, 6), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=350.0),
+    "RTX 5090": KnownGpu(cc=(12, 0), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=575.0),
+    "RTX Pro 6000 Blackwell": KnownGpu(cc=(12, 0), fp64_ratio=0.015625, fp64_ratio_label="1:64", tdp_watts=600.0),
 }
 
 #: Phase 3 placement modes.
@@ -110,8 +159,15 @@ ENVELOPE_OVERHEAD_THRESHOLD: float = 0.10  # +10% to step time
 # Kill criteria constants
 # ---------------------------------------------------------------------------
 
-#: K1: arm (B) within this factor of arm (C) => FP64 hardware unnecessary.
+#: K1: arm (B) within this factor of arm (C) on violation rate => FP64 hardware
+#: unnecessary. Violation rate has a structural floor so the ratio is meaningful.
 K1_FACTOR: float = 2.0
+#: K1 weight-error threshold (absolute, relative). Arm C IS the ground truth so
+#: its self-error is exactly 0; taking a ratio B/C is degenerate. Instead we
+#: check arm B's direct divergence from C against this absolute level. 1e-6
+#: relative is the point at which FP64 hardware made no practical difference to
+#: the weights — summation error was the culprit, no FP64 hardware needed.
+K1_WEIGHT_ERROR_ABS_THRESHOLD: float = 1e-6
 #: K2: fp32 violations only at measured kappa >= this => downgrade if real
 #: training never reaches the failure regime.
 K2_KAPPA_THRESHOLD: float = 1e12
@@ -225,10 +281,14 @@ __all__ = [
     "MPMATH_CERT_MAX_M",
     "MPMATH_CERT_MAX_N",
     "DEFAULT_PRICES",
+    "DEFAULT_POWER_LIMITS",
+    "KnownGpu",
+    "KNOWN_GPUS",
     "PHASE3_BATCH_GRID",
     "PHASE3_N_GRID",
     "ENVELOPE_OVERHEAD_THRESHOLD",
     "K1_FACTOR",
+    "K1_WEIGHT_ERROR_ABS_THRESHOLD",
     "K2_KAPPA_THRESHOLD",
     "PATHS",
     "Paths",

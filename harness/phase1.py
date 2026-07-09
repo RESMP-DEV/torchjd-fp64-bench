@@ -99,10 +99,14 @@ def _run_cell(
     ground_truth_solve = "fp64-cpu" if aggregator == "upgrad" else "fp64-gpu"
     w_star = _solve_weights(aggregator, G_star, ground_truth_solve)
 
-    # 4. Metrics evaluated in fp64 against G_star via the identity.
+    # 4. Metrics evaluated in fp64 against G_star via the identity. Upcast the
+    #    weight vectors to fp64 before the strict-fp64 helpers: the brief
+    #    mandates *evaluating* metrics in fp64 regardless of the arm's solve dtype.
     metrics = compute_metrics(G_star, w)
-    rel_w_err = relative_weight_error(w, w_star)
-    ang_err = angular_error_deg(G_star, w, w_star)
+    w64 = w.to(torch.float64)
+    w_star64 = w_star.to(torch.float64)
+    rel_w_err = relative_weight_error(w64, w_star64)
+    ang_err = angular_error_deg(G_star, w64, w_star64)
 
     return {
         "measured_kappa": constructed.measured_kappa,

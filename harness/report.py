@@ -20,6 +20,17 @@ from harness import config
 def _verdict_k1(phase1_df: pd.DataFrame | None) -> tuple[str, bool, str]:
     """K1: arm (B) within 2x of arm (C) on violation rate & weight error across
     the certified sweep => FP64 hardware unnecessary, recommend against the feature.
+
+    Subtlety: arm C IS the ground truth (fp64 formation + fp64 solve), so its
+    relative_weight_error is exactly 0 by construction. Taking a ratio B/C on
+    weight error is therefore degenerate (division by zero). The correct
+    interpretation of "B within 2x of C": arm B's weights should be numerically
+    indistinguishable from arm C's. Since w_star = w_C, arm B's
+    relative_weight_error column IS the direct B-vs-C divergence ||w_B - w_C||
+    / ||w_C||. We check it against an absolute threshold (1e-6 relative) rather
+    than a ratio. For violation rate, both arms can have a nonzero structural
+    floor (from reg_eps regularization), so the ratio B/C is meaningful there;
+    when both are ~0 they match trivially.
     """
     if phase1_df is None or phase1_df.empty:
         return "inconclusive", False, "Phase 1 CSV not available."
@@ -31,17 +42,27 @@ def _verdict_k1(phase1_df: pd.DataFrame | None) -> tuple[str, bool, str]:
         return "inconclusive", False, "No B/C arm rows."
     b = sub[sub["formation_arm"] == "B"]
     c = sub[sub["formation_arm"] == "C"]
-    b_viol = b["violation_rate_tau0"].mean()
-    c_viol = c["violation_rate_tau0"].mean()
-    b_werr = b["relative_weight_error"].mean()
-    c_werr = c["relative_weight_error"].mean()
-    # Within 2x: b <= 2 * c on both metrics (guarding zero).
-    ratio_viol = (b_viol + 1e-12) / max(c_viol, 1e-12)
-    ratio_werr = (b_werr + 1e-12) / max(c_werr, 1e-12)
-    killed = bool(ratio_viol <= config.K1_FACTOR and ratio_werr <= config.K1_FACTOR)
+
+    # Violation-rate axis: ratio B/C is meaningful when both have a structural
+    # floor. When both ~0, they match (ratio -> 1).
+    b_viol = float(b["violation_rate_tau0"].mean())
+    c_viol = float(c["violation_rate_tau0"].mean())
+    viol_within = b_viol <= config.K1_FACTOR * max(c_viol, 1e-12) or b_viol < 1e-9
+
+    # Weight-error axis: arm C is the ground truth (error = 0), so check arm B's
+    # absolute divergence from C directly. K1 fires if B's weights match C's to
+    # better than 1e-6 relative — the level at which FP64 hardware made no
+    # difference to the weights.
+    b_werr = float(b["relative_weight_error"].mean())
+    werr_within = b_werr < config.K1_WEIGHT_ERROR_ABS_THRESHOLD
+
+    killed = bool(viol_within and werr_within)
     msg = (
-        f"B vs C: violation rate ratio {ratio_viol:.2f}x, weight error ratio "
-        f"{ratio_werr:.2f}x (K1 threshold {config.K1_FACTOR}x)."
+        f"B vs C: violation rate B={b_viol:.4f} C={c_viol:.4f} "
+        f"({'within' if viol_within else 'outside'} {config.K1_FACTOR}x); "
+        f"B weight error vs ground truth = {b_werr:.3e} "
+        f"({'below' if werr_within else 'above'} abs threshold "
+        f"{config.K1_WEIGHT_ERROR_ABS_THRESHOLD:.0e})."
     )
     return ("KILLED" if killed else "not triggered", killed, msg)
 

@@ -161,6 +161,7 @@ def run(
         {
             "device": r.name, "compute_cap": f"{r.compute_capability[0]}.{r.compute_capability[1]}",
             "fp32_tflops": r.fp32_tflops, "fp64_tflops": r.fp64_tflops,
+            "fp64_ratio": r.fp64_ratio, "fp64_ratio_label": r.fp64_ratio_label,
             "price_usd": r.price_usd, "power_watts": r.power_watts,
             "fp64_gflops_per_dollar": r.fp64_gflops_per_dollar,
             "sm60_note": r.sm60_note,
