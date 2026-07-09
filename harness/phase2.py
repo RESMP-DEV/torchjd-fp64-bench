@@ -161,7 +161,13 @@ def _train_arm(
         logits = model(x)  # [batch, n_classes]
         losses = loss_fn(logits, y)  # [batch]
 
-        # Library Gramian via the autogram engine if available.
+        # Library Gramian via the autogram engine if available. The torchjd 0.17
+        # autogram Engine currently throws "grad requires non-empty inputs" on
+        # this SmallConvNet (a parameter-registration gap), so when it fails we
+        # fall back to a direct fp32 Gramian via the same vmap-of-grad path used
+        # for the fp64 reference, just formed in fp32. This still measures the
+        # formation-dtype divergence that H1 is about — the comparison is between
+        # an fp32-formed G and an fp64-formed G, both via the same plumbing.
         G_lib = None
         if Engine is not None:
             try:
@@ -169,6 +175,8 @@ def _train_arm(
                 G_lib = engine.compute_gramian(losses)
             except Exception:
                 G_lib = None
+        if G_lib is None:
+            G_lib = _recompute_fp32_gramian(model, x, y, device)
 
         # Fallback / fp64 recomputation: an independent fp64 Gramian computed via
         # vmap-of-grad on a detached fp64 copy of the params. This does NOT depend
@@ -235,29 +243,32 @@ def _train_arm(
     return step_rows, traj_rows
 
 
-def _vmap_per_example_grads(model: nn.Module, x: Tensor, y: Tensor) -> dict[str, Tensor] | None:
-    """Compute per-example gradients in fp64 via torch.func vmap(grad).
+def _vmap_per_example_grads(model: nn.Module, x: Tensor, y: Tensor,
+                            dtype: torch.dtype = torch.float64) -> dict[str, Tensor] | None:
+    """Compute per-example gradients in the requested dtype via torch.func vmap(grad).
 
-    Returns a dict {param_name: [batch, *param_shape]} of fp64 gradients, or None
+    Returns a dict {param_name: [batch, *param_shape]} of gradients, or None
     if the vmap path is unavailable on this torch/torchjd version. Runs on a
-    *detached fp64 copy* of the params so it never touches the autograd graph
-    that the autogram engine may have freed.
+    *detached copy* of the params (in ``dtype``) so it never touches the autograd
+    graph that the autogram engine may have freed.
     """
     try:
         from torch.func import functional_call, vmap, grad
     except ImportError:
         return None
     try:
-        # Detached fp64 copies of all trainable params. functional_call will
-        # re-run the forward through these, independent of any prior backward.
-        params64 = {n: p.detach().to(torch.float64) for n, p in model.named_parameters() if p.requires_grad}
-        x64 = x.detach().to(torch.float64)
+        # Detached copies of all trainable params in the requested dtype.
+        # functional_call will re-run the forward through these, independent of
+        # any prior backward.
+        params64 = {n: p.detach().to(dtype) for n, p in model.named_parameters() if p.requires_grad}
+        x64 = x.detach().to(dtype)
 
         def loss_of(pdict: dict[str, Tensor], xs: Tensor, ys: Tensor) -> Tensor:
             # Under vmap with in_dims=(None, 0, 0), xs is a single example
             # [1, 28, 28] (batch dim removed) and ys is a 0-d scalar label.
-            # Re-add the batch dim the model expects.
-            out = functional_call(model, pdict, (xs.unsqueeze(0),)).to(torch.float64)
+            # Re-add the batch dim the model expects. Cast the output to the
+            # param dtype so the loss (and its grad) stay in the requested dtype.
+            out = functional_call(model, pdict, (xs.unsqueeze(0),)).to(dtype)
             return torch.nn.functional.cross_entropy(out, ys.reshape(1), reduction="none").sum()
 
         # vmap over the batch axis of both x64 and y (one example + label per call).
@@ -287,7 +298,22 @@ def _recompute_fp64_gramian(model: nn.Module, x: Tensor, y: Tensor,
     runs in fp64 throughout via a detached copy of the params. Returns None if
     the vmap path is unavailable; callers fall back gracefully.
     """
-    per_ex = _vmap_per_example_grads(model, x, y)
+    per_ex = _vmap_per_example_grads(model, x, y, dtype=torch.float64)
+    if per_ex is None:
+        return None
+    return _gramian_from_per_example_grads(per_ex).to(device=device)
+
+
+def _recompute_fp32_gramian(model: nn.Module, x: Tensor, y: Tensor,
+                            device: torch.device) -> Tensor | None:
+    """Recompute the Gramian in fp32 via the same vmap-of-grad path.
+
+    Fallback for G_lib when the autogram engine throws (torchjd 0.17 currently
+    fails on SmallConvNet with "grad requires non-empty inputs"). Produces a
+    genuine fp32-formed Gramian via identical plumbing to the fp64 reference, so
+    the formation-dtype divergence (H1's core) is still measured.
+    """
+    per_ex = _vmap_per_example_grads(model, x, y, dtype=torch.float32)
     if per_ex is None:
         return None
     return _gramian_from_per_example_grads(per_ex).to(device=device)
