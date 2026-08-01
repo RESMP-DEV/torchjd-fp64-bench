@@ -181,6 +181,10 @@ def upgrad_weighting(
     # Compute lam_max once for all m FISTA solves (eigvalsh is a CUDA sync point
     # we don't want to repeat m times). Used only by the torch-native solver arms.
     if solve != "fp64-cpu":
+        # Weight selection is not part of the model's backward graph. Detaching
+        # here prevents FISTA's thousands of iterations from retaining autograd
+        # history when the Gramian came directly from a differentiable engine.
+        Gw = Gw.detach()
         lam_max = torch.linalg.eigvalsh(Gw)[-1].detach()
         # Dtype-appropriate FISTA tolerance: fp32 cannot reach 1e-12 (below its
         # epsilon ~1.2e-7), so asking for it makes the solver run all max_iter
@@ -203,12 +207,12 @@ def upgrad_weighting(
             W[:, i] = w_col.to(dtype=work_dtype, device=work_device)
         # W[:, i] = projection of u_i; aggregate by summing across i (the pref index).
         return W.sum(dim=1)
-    else:
-        # Batched FISTA: solve all m preference vectors in one set of launches.
-        # V[i] = projection of u_i. Aggregate: result[j] = sum_i V[i, j].
-        V = _solve_qp_box_batched(Gw, U, lam_max=lam_max,
-                                  max_iter=solver_max_iter, tol=effective_tol)
-        return V.sum(dim=0)
+
+    # Batched FISTA: solve all m preference vectors in one set of launches.
+    # V[i] = projection of u_i. Aggregate: result[j] = sum_i V[i, j].
+    V = _solve_qp_box_batched(Gw, U.detach(), lam_max=lam_max,
+                              max_iter=solver_max_iter, tol=effective_tol)
+    return V.sum(dim=0)
 
 
 __all__ = ["upgrad_weighting", "SolveBackend"]
