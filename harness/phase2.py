@@ -145,10 +145,8 @@ def _train_arm(
     loss_fn = nn.CrossEntropyLoss(reduction="none")
 
     try:
-        from torchjd.aggregation import UPGradWeighting
         from torchjd.autogram import Engine
-    except Exception:
-        UPGradWeighting = None  # type: ignore[misc, assignment]
+    except ImportError:
         Engine = None  # type: ignore[misc, assignment]
 
     step_rows: list[dict] = []
@@ -173,10 +171,14 @@ def _train_arm(
             try:
                 engine = Engine(model, batch_dim=0)
                 G_lib = engine.compute_gramian(losses)
-            except Exception:
+            except Exception:  # noqa: BLE001 - any engine failure uses the fallback
                 G_lib = None
-        if G_lib is None:
-            G_lib = _recompute_fp32_gramian(model, x, y, device)
+        # Keep the engine result distinct from the fp32 fallback. In
+        # particular, the independent spot check must know whether it can use
+        # the library path or needs its plain-autograd fallback.
+        G_fp32 = G_lib
+        if G_fp32 is None:
+            G_fp32 = _recompute_fp32_gramian(model, x, y, device)
 
         # Fallback / fp64 recomputation: an independent fp64 Gramian computed via
         # vmap-of-grad on a detached fp64 copy of the params. This does NOT depend
@@ -186,12 +188,11 @@ def _train_arm(
         G_fp64 = _recompute_fp64_gramian(model, x, y, device)
 
         # Solve weights. The fp32-vs-fp64 comparison is only meaningful when we
-        # have BOTH the library's fp32 Gramian AND the fp64 recomputation; if
-        # G_lib is absent (torchjd not installed / engine threw), w_fp32 is a
-        # uniform fallback and comparing it to fp64 weights would manufacture a
-        # spurious divergence signal.
-        if G_lib is not None:
-            w_fp32 = upgrad_weighting(G_lib, solve="fp32-gpu")
+        # have BOTH an fp32 Gramian and the fp64 recomputation. The fp32
+        # Gramian may come from the library or the same vmap plumbing used for
+        # the formation-dtype fallback.
+        if G_fp32 is not None:
+            w_fp32 = upgrad_weighting(G_fp32, solve="fp32-gpu")
         else:
             w_fp32 = torch.full((m,), 1.0 / m, device=device)
         if G_fp64 is not None:
@@ -225,15 +226,15 @@ def _train_arm(
         # we only log what we can defend (loss, and cond_fp64 as a stat).
         if G_fp64 is not None:
             row["cond_fp64"] = condition_number(G_fp64)
-        if G_lib is not None and G_fp64 is not None:
+        if G_fp32 is not None and G_fp64 is not None:
             # Metrics evaluated in fp64 per the brief; upcast weights first
             # (they come back in the solve dtype, which may be fp32).
             w32_64 = w_fp32.to(torch.float64)
             w64_64 = w_fp64.to(torch.float64)
             row["weight_divergence"] = relative_weight_error(w32_64, w64_64)
-            m_lib = compute_metrics(G_fp64, w_fp32)
+            m_fp32 = compute_metrics(G_fp64, w_fp32)
             m_fp64 = compute_metrics(G_fp64, w_fp64)
-            row["violations_fp32weights"] = m_lib.violation_rate_tau0
+            row["violations_fp32weights"] = m_fp32.violation_rate_tau0
             row["violations_fp64weights"] = m_fp64.violation_rate_tau0
         if spot_err is not None:
             row["spot_max_rel_err"] = spot_err
@@ -253,7 +254,7 @@ def _vmap_per_example_grads(model: nn.Module, x: Tensor, y: Tensor,
     graph that the autogram engine may have freed.
     """
     try:
-        from torch.func import functional_call, vmap, grad
+        from torch.func import functional_call, grad, vmap
     except ImportError:
         return None
     try:
