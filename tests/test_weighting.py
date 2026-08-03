@@ -5,6 +5,7 @@ against torchjd's own output to relative tolerance 1e-10 on random
 well-conditioned inputs before running any experiment."
 """
 
+import pytest
 import torch
 
 from harness.weighting.validate import (
@@ -53,3 +54,24 @@ def test_upgrad_fp32_gpu_solver_runs():
     w = upgrad_weighting(G, solve="fp32-gpu")
     assert w.shape == (6,)
     assert torch.isfinite(w).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_upgrad_torch_solver_does_not_retain_autograd_graph():
+    """Iterative weighting must not build a graph from differentiable Gramians."""
+    from harness.weighting.upgrad_fp import upgrad_weighting
+
+    device = torch.device("cuda")
+    base = torch.randn(
+        4, 8, dtype=torch.float32, device=device, requires_grad=True
+    )
+    gramian = base @ base.T + 1e-3 * torch.eye(4, device=device)
+
+    weights = upgrad_weighting(
+        gramian,
+        solve="fp32-gpu",
+        solver_max_iter=50,
+    )
+
+    assert not weights.requires_grad
+    assert weights.grad_fn is None

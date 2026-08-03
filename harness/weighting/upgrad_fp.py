@@ -41,40 +41,61 @@ SolveBackend = Literal["fp64-cpu", "fp64-gpu", "fp32-gpu"]
 
 
 # ---------------------------------------------------------------------------
-# QP solver: min_v v^T G v s.t. v >= u
+# QP solver: min_v v^T G v s.t. v >= u  (batched over m preference vectors)
 # ---------------------------------------------------------------------------
 
-def _solve_qp_box(G: Tensor, u: Tensor, *, device: torch.device, dtype: torch.dtype,
-                  max_iter: int = 5000, tol: float = 1e-12) -> Tensor:
-    """Solve min_v v^T G v s.t. v >= u via FISTA on the GPU/CPU in the given dtype.
+def _solve_qp_box_batched(G: Tensor, U: Tensor, *, lam_max: Tensor,
+                          max_iter: int = 2000, tol: float = 1e-12,
+                          check_every: int = 25) -> Tensor:
+    """Solve min_v v^T G v s.t. v >= u for ALL m preference vectors at once.
 
-    The constraint set {v : v >= u} is a box; projection is ``torch.clamp(v, min=u)``.
-    Gradient of (1/2) v^T (2G) v is 2 G v; the quadratic's Lipschitz constant is
-    2*lambda_max(G), so the FISTA step is 1/(2*lambda_max(G) + eps).
+    ``U`` is ``[m, m]`` — each row is a preference vector u_i = pref_i * e_i.
+    Returns ``V`` of shape ``[m, m]`` where ``V[i]`` is the solution for ``U[i]``.
+    FISTA is applied to the whole batch simultaneously: one ``G @ V.T`` matmul
+    per iteration handles all m vectors, so the per-iteration CUDA launch
+    overhead is paid once instead of m times. This is the difference between
+    ~13s and ~50ms for m=16 on a 3090.
 
-    Converges to the true optimum on PSD G. For the fp64 control we instead call
-    qpsolvers (see :func:`_solve_qp_quadprog`); this torch solver is used only
-    for the dtype-study arms where we are measuring drift, not asserting
-    bit-exactness to quadprog.
+    The constraint set {v : v >= u} is a box; per-row projection is clamp.
+    Gradient of (1/2) v^T (2G) v is 2 G v, batched as 2 (G @ V.T).T. The
+    Lipschitz constant is 2*lambda_max(G) (same for all rows since they share G),
+    so the step size is 1/(2*lam_max).
+
+    ``lam_max`` is precomputed once by the caller. ``check_every`` limits CUDA
+    syncs: we only test convergence every N iterations.
     """
-    m = G.shape[0]
-    lam_max = torch.linalg.eigvalsh(G)[-1].clamp(min=1e-30)
-    step = 1.0 / (2.0 * lam_max + 1e-30)
+    step = 1.0 / (2.0 * lam_max.clamp(min=1e-30) + 1e-30)
 
-    v = torch.clamp(u.clone(), min=u)  # feasible start
-    y = v.clone()
+    V = torch.clamp(U.clone(), min=U)  # feasible start, [m, m]
+    V_prev = V.clone()
+    Y = V.clone()
     t = 1.0
-    for _ in range(max_iter):
-        grad = 2.0 * (G @ y)
-        v_new = torch.clamp(y - step * grad, min=u)
+    for it in range(max_iter):
+        # grad_i = 2 G y_i for all i:  (G @ Y.T) is [m, m], transpose -> per-row grads.
+        grad = 2.0 * (G @ Y.T).T  # [m, m]
+        V_new = torch.clamp(Y - step * grad, min=U)
         t_new = 0.5 * (1.0 + (1.0 + 4.0 * t * t) ** 0.5)
-        y = v_new + ((t - 1.0) / t_new) * (v_new - v)
-        moved = float((v_new - v).abs().max().item())
-        v = v_new
+        Y = V_new + ((t - 1.0) / t_new) * (V_new - V)
+        V, V_prev = V_new, V
         t = t_new
-        if moved < tol:
-            break
-    return v
+        if (it + 1) % check_every == 0:
+            moved = float((V - V_prev).abs().max().item())
+            V_prev = V.clone()
+            if moved < tol:
+                break
+    return V  # [m, m], row i solves U[i]
+
+
+def _solve_qp_box(G: Tensor, u: Tensor, *, device: torch.device, dtype: torch.dtype,
+                  lam_max: Tensor, max_iter: int = 2000, tol: float = 1e-12,
+                  check_every: int = 25) -> Tensor:
+    """Solve min_v v^T G v s.t. v >= u for a single vector (thin wrapper around
+    the batched solver). Kept for the single-vector API; the caller normally
+    uses the batched path directly via :func:`_solve_qp_box_batched`.
+    """
+    U = u.unsqueeze(0)  # [1, m]
+    V = _solve_qp_box_batched(G, U, lam_max=lam_max, max_iter=max_iter, tol=tol, check_every=check_every)
+    return V[0]
 
 
 def _solve_qp_quadprog(G: Tensor, u: Tensor) -> Tensor:
@@ -157,24 +178,41 @@ def upgrad_weighting(
     # regularize: add reg_eps * I.
     Gw = Gw + reg_eps * torch.eye(m, dtype=work_dtype, device=work_device)
 
-    # U = diag(pref_weights). projector solves the QP for each u_i = pref_i * e_i.
-    # We store each projection as a column of W: W[:, i] = project(pref_i * e_i).
-    # The aggregated weight is the sum over the preference index i, i.e. sum
-    # across columns: result[j] = sum_i W[j, i]. (Matches torchjd's
-    # apply_along_axis(axis=-1) over rows of diag(pref) followed by sum(dim=0).)
-    W = torch.zeros((m, m), dtype=work_dtype, device=work_device)
-    for i in range(m):
-        u = torch.zeros(m, dtype=work_dtype, device=work_device)
-        u[i] = pref[i]
-        if solve == "fp64-cpu":
-            w_col = _solve_qp_quadprog(Gw, u)
-            # quadprog returns float64 on CPU; cast back to work dtype/device.
-            w_col = w_col.to(dtype=work_dtype, device=work_device)
-        else:
-            w_col = _solve_qp_box(Gw, u, device=work_device, dtype=work_dtype,
-                                  max_iter=solver_max_iter, tol=solver_tol)
-        W[:, i] = w_col
-    return W.sum(dim=1)
+    # Compute lam_max once for all m FISTA solves (eigvalsh is a CUDA sync point
+    # we don't want to repeat m times). Used only by the torch-native solver arms.
+    if solve != "fp64-cpu":
+        # Weight selection is not part of the model's backward graph. Detaching
+        # here prevents FISTA's thousands of iterations from retaining autograd
+        # history when the Gramian came directly from a differentiable engine.
+        Gw = Gw.detach()
+        lam_max = torch.linalg.eigvalsh(Gw)[-1].detach()
+        # Dtype-appropriate FISTA tolerance: fp32 cannot reach 1e-12 (below its
+        # epsilon ~1.2e-7), so asking for it makes the solver run all max_iter
+        # iterations futilely (~5x slower on GPU). Floor the tolerance at ~100x
+        # the dtype epsilon: fp64 -> 1e-12 (solver_tol), fp32 -> ~1e-5. The fp32
+        # arm is *supposed* to drift at fp32 precision, so early-exit there is
+        # correct, not a loss of rigor.
+        dtype_floor = 100.0 * torch.finfo(work_dtype).eps
+        effective_tol = max(solver_tol, float(dtype_floor))
+
+    # U = diag(pref_weights): each row i is the preference vector u_i = pref_i * e_i.
+    # The projector solves the QP min_v v^T G v s.t. v >= u_i for each i.
+    U = torch.diag(pref)  # [m, m], rows are preference vectors
+    if solve == "fp64-cpu":
+        # quadprog is numpy-only and not batchable; loop over rows (it's CPU,
+        # fast at ~0.5s total for m=16, and this is the torchjd-exact control arm).
+        W = torch.zeros((m, m), dtype=work_dtype, device=work_device)
+        for i in range(m):
+            w_col = _solve_qp_quadprog(Gw, U[i])
+            W[:, i] = w_col.to(dtype=work_dtype, device=work_device)
+        # W[:, i] = projection of u_i; aggregate by summing across i (the pref index).
+        return W.sum(dim=1)
+
+    # Batched FISTA: solve all m preference vectors in one set of launches.
+    # V[i] = projection of u_i. Aggregate: result[j] = sum_i V[i, j].
+    V = _solve_qp_box_batched(Gw, U.detach(), lam_max=lam_max,
+                              max_iter=solver_max_iter, tol=effective_tol)
+    return V.sum(dim=0)
 
 
 __all__ = ["upgrad_weighting", "SolveBackend"]

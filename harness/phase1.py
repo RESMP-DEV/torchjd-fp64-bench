@@ -100,11 +100,14 @@ def _run_cell(
     w_star = _solve_weights(aggregator, G_star, ground_truth_solve)
 
     # 4. Metrics evaluated in fp64 against G_star via the identity. Upcast the
-    #    weight vectors to fp64 before the strict-fp64 helpers: the brief
-    #    mandates *evaluating* metrics in fp64 regardless of the arm's solve dtype.
-    metrics = compute_metrics(G_star, w)
-    w64 = w.to(torch.float64)
-    w_star64 = w_star.to(torch.float64)
+    #    weight vectors to fp64 and co-locate on the reference device before the
+    #    strict-fp64 helpers: the brief mandates *evaluating* metrics in fp64
+    #    regardless of the arm's solve dtype. Solves like fp64-cpu return CPU
+    #    tensors, so move them onto G_star's device to avoid mixed-device errors.
+    ref_device = G_star.device
+    w64 = w.to(ref_device, dtype=torch.float64)
+    w_star64 = w_star.to(ref_device, dtype=torch.float64)
+    metrics = compute_metrics(G_star, w64)
     rel_w_err = relative_weight_error(w64, w_star64)
     ang_err = angular_error_deg(G_star, w64, w_star64)
 

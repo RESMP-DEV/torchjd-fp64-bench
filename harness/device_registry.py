@@ -127,8 +127,8 @@ def enumerate_devices() -> list[DeviceRecord]:
         except Exception:
             fp64 = float("nan")
         sm60_ok, sm60_note = _check_sm60_support(device, cc)
-        # Annotate the native FP64 ratio from KNOWN_GPUS by name match.
-        known = _match_known_gpu(props.name)
+        # Annotate the native FP64 ratio from KNOWN_GPUS by name + CC match.
+        known = _match_known_gpu(props.name, cc)
         records.append(
             DeviceRecord(
                 index=i,
@@ -207,23 +207,23 @@ def _match(table: dict[str, float], name: str) -> float | None:
     return table[best_key] if best_key is not None else None
 
 
-def _match_known_gpu(name: str) -> config.KnownGpu | None:
+def _match_known_gpu(name: str, cc: tuple[int, int]) -> config.KnownGpu | None:
     """Match a detected device name against KNOWN_GPUS, validating by CC.
 
     Token containment picks a candidate key; we additionally require the
     candidate's compute capability to match what the registry detected, so that
     "RTX 6000"-style names don't collide across generations (Ada sm_89 vs
-    Blackwell sm_120). CC is validated by the caller passing the detected cc
-    through DeviceRecord; here we just return the best name match and let the
-    ratio be informational — the measured fp64/fp32 in DeviceRecord is the
-    ground truth used for economics, not this annotation.
+    Blackwell sm_120). Without the CC check, a future "RTX 6000" entry for Ada
+    would silently mis-annotate a Blackwell card (or vice versa). The ratio is
+    annotation-only — the measured fp64/fp32 in DeviceRecord is the ground truth
+    used for economics, not this annotation.
     """
     name_tokens = set(_tokens(name))
     best_key = None
     best_score: tuple[int, int] = (-1, -1)
     for key in config.KNOWN_GPUS:
         key_tokens = _tokens(key)
-        if all(tok in name_tokens for tok in key_tokens):
+        if all(tok in name_tokens for tok in key_tokens) and config.KNOWN_GPUS[key].cc == cc:
             score = (len(key_tokens), len(key))
             if score > best_score:
                 best_score = score
