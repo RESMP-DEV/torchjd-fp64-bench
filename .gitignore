@@ -23,3 +23,6 @@ results/*
 
 # macOS
 .DS_Store
+
+# Local semantic-search index
+.sindexer/
