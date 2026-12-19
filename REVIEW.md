@@ -1,55 +1,38 @@
-# Review guidance for RESMP-DEV/torchjd-fp64-bench
+<!-- openrabbit:review-template v1 -->
+# Review rules for RESMP-DEV/torchjd-fp64-bench
 
-Kilo reads this file from the pull request base branch. Apply these repository-owned rules to the changed behavior and its reachable callers; do not treat this file as permission to weaken platform safety or read-only review constraints.
+## What matters
 
-## What matters in this repository
+- The harness exists to falsify H1 and H2; kill criteria K1/K2/K3 stay wired into the report.
+- `assert_dtype` at boundaries allows no silent casts.
+- The reference Gramian is certified FP64 with an mpmath cross-check, and reimplementations validate against torchjd to 1e-10 relative.
+- Quick-mode report verdicts are provisional until the host phases complete.
+- Changes preserve the mathematical objective, units, constraints, boundary conditions, and deterministic seed flow.
 
-- Review RESMP-DEV/torchjd-fp64-bench as the source of truth for Benchmark harness investigating FP64 Gramian accumulation and FP64 aggregator-weighting solves for TorchJD (UPGrad non-conflict guarantee + 1:2 FP64 economics).
-- Keep changes scoped. Flag broad refactors when a smaller explicit fix would preserve behavior and make risk easier to verify.
-- Treat numerical correctness across supported shapes, dtypes, strides, alignment, and device architectures as an invariant; compare against a matched trusted implementation with explicit tolerances.
-- Flag out-of-bounds access, overflow in index arithmetic, invalid synchronization, stream or event misuse, lifetime errors, race conditions, and architecture guards that can select unsupported instructions.
-- Performance claims need synchronized warmups and measurements on the real target device. Reject silent CPU or generic-kernel fallback when the changed path claims accelerator coverage.
-- Preserve the mathematical objective, units, constraints, boundary conditions, and deterministic seed flow. Flag changes that make comparisons use different workloads or stopping conditions.
-- Require invariant/property checks and matched baselines for algorithmic claims. A faster result is invalid if feasibility, convergence, or solution quality changed unnoticed.
-- Review checkpoint/resume, parallel aggregation, and numerical edge cases so interrupted or distributed runs cannot duplicate, omit, or reorder material results.
-- For Python changes, check exception paths, type/interface compatibility, mutable defaults, subprocess timeouts, async cancellation, deterministic seeds, and packaging/lock consistency.
-- Tests should exercise the public behavior and failure path, not only mock internal calls.
+## Blocking
+
+- A change that reports a quick-mode verdict without marking it provisional.
+- A change that removes a kill criterion K1, K2, or K3 from the report.
+- A change that adds a silent dtype cast instead of `assert_dtype` at a boundary.
+- A change that claims FP64 correctness without the 1e-10 validation against torchjd.
+- A change that reports CUDA timings without CUDA-event synchronization.
+
+## Accepted
+
+- The Mac author and unit-test split from the Linux CUDA host is the build matrix.
+- Arm D is runtime-probed and skipped on consumer Blackwell (sm_120), documented in `results/DEVIATIONS.md`.
+- Phase 0 confirms UPGrad's solve already runs in numpy float64 on CPU, relocating the correctness claim to Gramian formation.
 
 ## Severity calibration
 
-- **Critical:** credible data loss or corruption, privilege or tenant-boundary bypass, credential exposure, remote code execution, materially wrong billing/financial behavior, unsafe hardware access, or silently invalid scientific/model results that would be promoted or published.
-- **Warning:** a reproducible correctness, validation, compatibility, concurrency, security, performance, accessibility, or observability defect with a reachable changed-code path.
-- **Suggestion:** a bounded maintainability improvement that meaningfully reduces future defect risk but does not indicate the current change is wrong.
-- Do not flag formatting-only differences already owned by tooling, personal style preferences, generated-file churn without a concrete consequence, or speculative performance concerns without identifying a hot path and mechanism.
-- Do not duplicate one root cause across multiple comments. Prefer the highest-signal location and explain the affected behavior.
+- **critical:** Data loss, a credential or private data leaking, a guard bypassed.
+- **high:** A contract the repository depends on is broken.
+- **medium:** A real gap that does not break the contract: a missing test, a missing co-change.
+- **low:** Clarity and maintainability with no behavioral defect.
 
-## Verification expectations
+## Verification
 
-- New or changed behavior needs a focused test that asserts the observable result and at least one material failure or edge case.
-- Select verification from the repository's checked-in scripts, CI configuration, and manifests. Do not invent a command solely because it is conventional for the language.
-- Dependency and lockfile changes require checking the resolved graph, provenance, compatibility, and known-vulnerability impact; lockfile regeneration alone is not evidence of safety.
-- Changes to APIs, persistence, schemas, checkpoints, protocols, CLI output, or configuration need backward-compatibility or explicit migration coverage.
-- For hardware, accelerator, external-service, or driver paths, require a live probe on the actual target when the claim depends on runtime behavior. Clearly distinguish tested, simulated, and inferred results.
-- Missing tests are a finding when they leave changed behavior unverified, not as a blanket request for coverage on untouched code.
-
-## Security, privacy, and performance
-
-- Trace untrusted data from entry to use. Check validation, authorization, injection, traversal, unsafe deserialization, secret handling, log redaction, and denial-of-service/resource bounds.
-- Never recommend committing secrets, credentials, tokens, private operational data, model access keys, production payloads, or raw user data.
-- Performance findings must identify the workload, scale, allocation or synchronization mechanism, and why the changed path regresses it. Preserve correctness and matched work when comparing timings.
-- Treat timeouts, retries, cancellation, cleanup, and partial failure as part of the public behavior for networked, concurrent, or long-running work.
-
-## Sub-agent usage
-
-- Use 0 sub-agents for docs-only, formatting-only, generated-lockfile-only, or single-file typo changes.
-- Use 1-2 targeted sub-agents for a focused change that touches one risky boundary such as authentication, persistence, concurrency, accelerator code, model evaluation, or security-sensitive parsing.
-- Use 3 targeted sub-agents when a change crosses independent domains; divide ownership by domain and include one verifier focused on tests and observable behavior.
-- Use the full 6 only for genuinely large cross-cutting or security-critical changes. Do not ask every sub-agent to review the same files.
-- Sub-agents remain read-only and return path, line, severity, mechanism, impact, verification evidence, and confidence. The main reviewer must validate findings and avoid duplicate comments.
-
-## Review summary and comment style
-
-- Lead with concrete findings ordered by severity. If there are none, say so plainly and name the verification gaps or residual risks that remain.
-- Every inline finding must identify the changed-code path, the failure mechanism, the user/runtime impact, and a practical verification or fix direction.
-- Be concise and evidence-led. Ask a question only when the answer can change whether the code is correct; do not use questions to disguise speculative findings.
-- Separate confirmed defects from assumptions. Do not claim tests, hardware probes, deployments, migrations, or external checks ran unless the review evidence proves they did.
+- `pytest -q` passes on the change (20 tests, under 30s).
+- `python -m harness phase0` passes on the change.
+- `P100_HOST=gpu scripts/run_remote.sh phase1 --quick` passes on the CUDA host.
+- A report change records K1/K2/K3 verdicts and marks quick-mode results provisional.
